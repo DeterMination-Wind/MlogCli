@@ -9,7 +9,7 @@ import static mlog.Config.*;
 
 /** CLI entry point for MlogCli. */
 public final class Main {
-    static final String VERSION = "0.1.0";
+    static final String VERSION = "0.2.0";
     private static final Set<String> BATCH_COMMANDS = Set.of(
             "symbols", "check", "compile", "verify", "decompile",
             "simulate", "debug", "profile", "schematic", "inspect", "map", "probe");

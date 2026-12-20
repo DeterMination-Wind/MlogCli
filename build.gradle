@@ -1,6 +1,6 @@
 import java.security.MessageDigest
 plugins { id 'java' }
-version = '0.1.0'
+version = '0.2.0'
 group = 'mlog'
 def gamePath = findProperty('mindustryJar') ?: System.getenv('MINDUSTRY_JAR')
 def game = gamePath ? file(gamePath) : null

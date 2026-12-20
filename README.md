@@ -29,7 +29,7 @@ MlogCli 在每次编译、原版校验、无头模拟、调试、性能分析以
 ### 构建与测试
 
 ```bash
-# 构建发行包（build/app 与 build/distributions/MlogCli-0.1.0.zip）
+# 构建发行包（build/app 与 build/distributions/MlogCli-0.2.0.zip）
 ./gradlew assemble -PmindustryJar=/path/to/Mindustry.jar
 
 # 使用本地 Mindustry.jar 运行端到端实机验收测试
@@ -124,7 +124,7 @@ MlogCli runs each compilation, vanilla verification, headless simulation, debugg
 ### Build & Test
 
 ```bash
-# Build distribution (build/app and build/distributions/MlogCli-0.1.0.zip)
+# Build distribution (build/app and build/distributions/MlogCli-0.2.0.zip)
 ./gradlew assemble -PmindustryJar=/path/to/Mindustry.jar
 
 # Run end-to-end acceptance tests against your Mindustry.jar
