@@ -1,0 +1,4 @@
+ticks: 30
+links:
+  message1: message
+  cell1: memory-cell

@@ -1,0 +1,8 @@
+.gradle/
+build/
+*.log
+.idea/
+.vscode/
+out/
+output/
+*.local.yaml

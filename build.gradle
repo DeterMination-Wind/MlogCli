@@ -1,0 +1,50 @@
+import java.security.MessageDigest
+plugins { id 'java' }
+version = '0.1.0'
+group = 'mlog'
+def gamePath = findProperty('mindustryJar') ?: System.getenv('MINDUSTRY_JAR')
+def game = gamePath ? file(gamePath) : null
+dependencies {
+    implementation files('lib/gson-2.11.0.jar','lib/snakeyaml-2.6.jar')
+    compileOnly files(*(['lib/LogicSugar-942da06.jar'] + (game ? [game] : [])))
+}
+tasks.withType(JavaCompile).configureEach {
+    options.release = 17
+    options.encoding = 'UTF-8'
+}
+tasks.register('verifyInputs') {
+    doLast {
+        if(!game || !game.isFile()) throw new GradleException('Specify -PmindustryJar=path/to/Mindustry.jar or set MINDUSTRY_JAR')
+        file('dependencies.lock').eachLine { line ->
+            def (hash, name) = line.split('  ')
+            def actual = MessageDigest.getInstance("SHA-256").digest(file("lib/"+name).bytes).encodeHex().toString()
+            if(actual != hash) throw new GradleException("Dependency changed: "+name)
+        }
+    }
+}
+compileJava.dependsOn verifyInputs
+jar {
+    archiveFileName = 'MlogCli.jar'
+    manifest { attributes('Main-Class':'mlog.Main','Class-Path':'gson-2.11.0.jar snakeyaml-2.6.jar') }
+}
+tasks.register('installDist',Sync) {
+    into(layout.buildDirectory.dir('app'))
+    from(jar) { into 'lib' }
+    from('lib') { into 'lib' }
+    from('bin') { into 'bin'; filePermissions { unix('rwxr-xr-x') } }
+    from('.') { include 'examples/**','LICENSE','README.md','dependencies.lock','NOTICE.md' }
+}
+tasks.register('distZip',Zip) {
+    dependsOn installDist
+    archiveFileName = "MlogCli-${version}.zip"
+    destinationDirectory = layout.buildDirectory.dir('distributions')
+    from(installDist) { into 'MlogCli'; exclude 'bin/**' }
+    from('bin') { into 'MlogCli/bin'; filePermissions { unix('rwxr-xr-x') } }
+}
+assemble.dependsOn distZip
+tasks.register('integrationTest', Exec) {
+    dependsOn installDist
+    if (game) environment 'MINDUSTRY_JAR',game.absolutePath
+    commandLine (System.getProperty('os.name').startsWith('Windows')?'python':'python3'),'-X','utf8','-B','test/acceptance.py'
+}
+check.dependsOn integrationTest

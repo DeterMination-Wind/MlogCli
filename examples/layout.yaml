@@ -1,0 +1,19 @@
+name: CounterDemo
+description: Minimal MlogCli counter schematic
+tiles:
+  - id: main
+    block: micro-processor
+    x: 0
+    y: 0
+    program: main
+    links:
+      message1: msg
+      cell1: mem
+  - id: msg
+    block: message
+    x: 1
+    y: 0
+  - id: mem
+    block: memory-cell
+    x: 0
+    y: 1
