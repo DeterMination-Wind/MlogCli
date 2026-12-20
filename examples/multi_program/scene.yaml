@@ -1,0 +1,7 @@
+ticks: 10
+seed: 0
+links:
+  cell1: world-cell
+  message1: message
+memory:
+  cell1: [1, 12]

@@ -1,0 +1,12 @@
+# render0: reads world-cell (getlink 0 -> cell1), updates marker 1, prints to message1 (getlink 1)
+getlink mem 0
+getlink msg 1
+read frame mem 0
+read rad mem 1
+makemarker shape 1 10 10 true
+setmarker radius 1 rad 0 0
+setmarker color 1 %ff5500 0 0
+print "frame="
+print frame
+printflush msg
+stop

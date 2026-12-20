@@ -1,0 +1,7 @@
+# writer0: writes frame number and radius into linked world-cell (getlink 0 -> cell1)
+getlink mem 0
+write 1 mem 0
+write 12 mem 1
+wait 0.05
+write 2 mem 0
+stop

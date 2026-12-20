@@ -25,6 +25,10 @@ public final class Worker {
                 default -> throw new IllegalArgumentException(command);
             };
             Files.writeString(Path.of(args[2]), Json.GSON.toJson(result));
+        } catch(DiagnosticException dex) {
+            if(Boolean.TRUE.equals(req.get("verbose"))) dex.printStackTrace();
+            var failure = Map.of("ok",false,"exitCode",dex.exitCode,"diagnostics",List.of(dex.toDiagnostic()));
+            Files.writeString(Path.of(args[2]), Json.GSON.toJson(failure));
         } catch(Throwable ex) {
             if(Boolean.TRUE.equals(req.get("verbose"))) ex.printStackTrace();
             int code = ex instanceof IOException || ex instanceof LinkageError ? 2 :

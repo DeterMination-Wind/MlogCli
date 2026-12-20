@@ -222,10 +222,21 @@ public final class Blueprints {
     static void validateLink(Stile from, Stile to) {
         LogicBlock b=(LogicBlock)from.block;
         if (b.privileged) return;
+        String tileLabel = from.block.name + " (" + from.x + "," + from.y + ")";
+        if (to.block.privileged) {
+            throw new DiagnosticException("schematic.link.privileged", "schematic", tileLabel, "links", null,
+                "Processor " + tileLabel + " cannot link to privileged block " + to.block.name + " at (" + to.x + "," + to.y + ").",
+                "Use 'world-processor' for privileged blocks such as 'world-cell' or 'world-message'.", 1);
+        }
         double half=(to.block.size%2-from.block.size%2)*0.5;
         double distance=Math.hypot(to.x-from.x-half,to.y-from.y-half);
-        require(!to.block.privileged && distance<=b.range/Vars.tilesize+to.block.size/2.0,
-            "Invalid link from "+point(from.x,from.y)+" to "+point(to.x,to.y));
+        double maxRange = b.range/Vars.tilesize + to.block.size/2.0;
+        if (distance > maxRange) {
+            throw new DiagnosticException("schematic.link.range", "schematic", tileLabel, "links", null,
+                "Link from " + tileLabel + " to " + to.block.name + " (" + to.x + "," + to.y + ") is out of range (distance=" +
+                String.format(Locale.ROOT, "%.2f", distance) + ", max=" + String.format(Locale.ROOT, "%.2f", maxRange) + ").",
+                "Move the blocks closer or use a longer-range processor (micro: 10, logic: 22, hyper: 42, world: unlimited).", 1);
+        }
     }
 
     static void addTiles(Schematic sc, Map<?,?> layout, Map<?,?> programs, boolean edit) throws Exception {
@@ -283,23 +294,78 @@ public final class Blueprints {
             String code=str(row,"code",previous.code);
             String key=str(row,"program",null);
             if(key==null && row.containsKey("id") && programs.containsKey(row.get("id"))) key=row.get("id").toString();
+            String tileLabel = str(row, "id", t.x + "," + t.y) + " (" + t.x + "," + t.y + ")";
             if(key!=null){
-                require(programs.containsKey(key),"Missing compiled program "+key);
+                if(!programs.containsKey(key)) {
+                    String avail = programs.isEmpty() ? "none" : programs.keySet().toString();
+                    throw new DiagnosticException("schematic.program.missing", "schematic", tileLabel, "program", key,
+                        "Program '" + key + "' referenced by tile " + tileLabel + " was not found. Available programs: " + avail + ".",
+                        "Provide multiple programs via layout.yaml 'programs:', repeatable '--code " + key + "=<file>', '--programs <yaml/json>', or '--programs-dir <dir>'.", 1);
+                }
                 code=programs.get(key).toString();
                 used.add(key);
             }
             if(row.containsKey("links")) {
-                for(var entry:map(row.get("links")).entrySet()){
-                    String name=entry.getKey().toString();
-                    Object value=entry.getValue();
-                    Stile dst=byId.get(value.toString());
+                Object rawLinks = row.get("links");
+                List<Map.Entry<String, Object>> linkEntries = new ArrayList<>();
+                if (rawLinks instanceof Map<?,?> m) {
+                    for (var e : m.entrySet()) linkEntries.add(Map.entry(e.getKey().toString(), e.getValue()));
+                } else if (rawLinks instanceof List<?> items) {
+                    for (Object item : items) {
+                        if (item instanceof Map<?,?> lm) {
+                            Object target = lm.containsKey("target") ? lm.get("target") : lm.get("id");
+                            String lname = str(lm, "name", null);
+                            if (target == null) {
+                                throw new DiagnosticException("schematic.link.target", "schematic", tileLabel, "links", key,
+                                    "Link list item on tile " + tileLabel + " is missing 'target' (or 'id'): " + lm,
+                                    "Use '- { target: cell1, name: cell1 }' or mapping form 'links: { cell1: cell1 }'.", 1);
+                            }
+                            linkEntries.add(Map.entry(lname != null ? lname : "", target));
+                        } else if (item != null) {
+                            linkEntries.add(Map.entry("", item));
+                        }
+                    }
+                } else if (rawLinks != null) {
+                    throw new DiagnosticException("schematic.link.format", "schematic", tileLabel, "links", key,
+                        "Unsupported 'links' format on tile " + tileLabel + ": expected mapping or list.",
+                        "Use 'links: { cell1: cell1 }' or 'links: [{ target: cell1, name: cell1 }]'.", 1);
+                }
+                Map<String, Integer> autoCounters = new LinkedHashMap<>();
+                for(var entry : linkEntries){
+                    String name = entry.getKey();
+                    Object value = entry.getValue();
+                    Stile dst = byId.get(value.toString());
                     if(dst==null && value instanceof List<?>){
                         List<Integer> pt=point(value);
                         dst=sc.tiles.find(a->a.x==pt.get(0) && a.y==pt.get(1));
                     }
-                    require(dst!=null && dst!=t,"Invalid link target "+value);
-                    require(name.startsWith(LogicBlock.getLinkName(dst.block)), "Game would rename link "+name+" to "+LogicBlock.getLinkName(dst.block)+"N");
-                    for (LogicLink l:links) require(t.x+l.x!=dst.x || t.y+l.y!=dst.y,"Duplicate link target "+value);
+                    if(dst==null || dst==t) {
+                        throw new DiagnosticException("schematic.link.target", "schematic", tileLabel, "links" + (name.isEmpty() ? "" : "." + name), key,
+                            "Invalid link target '" + value + "' for link '" + (name.isEmpty() ? value : name) + "' on tile " + tileLabel + ".",
+                            "Reference an existing tile 'id' or coordinate [x, y] different from the processor itself.", 1);
+                    }
+                    String prefix = LogicBlock.getLinkName(dst.block);
+                    if (name.isEmpty()) {
+                        String cand = value.toString();
+                        if (cand.startsWith(prefix)) {
+                            name = cand;
+                        } else {
+                            int n = autoCounters.getOrDefault(prefix, 0) + 1;
+                            autoCounters.put(prefix, n);
+                            name = prefix + n;
+                        }
+                    } else if(!name.startsWith(prefix)) {
+                        throw new DiagnosticException("schematic.link.name", "schematic", tileLabel, "links." + name, key,
+                            "Link name '" + name + "' on tile " + tileLabel + " targets " + dst.block.name + " at (" + dst.x + "," + dst.y + "), which Mindustry would rename to '" + prefix + "N'.",
+                            "Rename link key '" + name + "' to start with '" + prefix + "', e.g. '" + prefix + "1' or '" + prefix + "2'.", 1);
+                    }
+                    for (LogicLink l:links) {
+                        if(t.x+l.x==dst.x && t.y+l.y==dst.y) {
+                            throw new DiagnosticException("schematic.link.duplicate", "schematic", tileLabel, "links." + name, key,
+                                "Duplicate link to " + dst.block.name + " (" + dst.x + "," + dst.y + ") on tile " + tileLabel + " (already linked as '" + l.name + "').",
+                                "Remove the duplicate link entry; each building can only be linked once per processor.", 1);
+                        }
+                    }
                     validateLink(t,dst);
                     links.add(new LogicLink(dst.x-t.x,dst.y-t.y,name,true));
                 }
@@ -316,7 +382,13 @@ public final class Blueprints {
             }
             t.config=encode(code,links,b);
         }
-        require(used.containsAll(programs.keySet()),"Not all compiled programs assigned to tiles. Assigned "+used+" of "+programs.keySet());
+        if(!used.containsAll(programs.keySet())) {
+            var unused = new LinkedHashSet<>(programs.keySet());
+            unused.removeAll(used);
+            throw new DiagnosticException("schematic.program.unused", "schematic", null, "programs", unused.iterator().next().toString(),
+                "Compiled programs not assigned to any processor tile: " + unused + " (assigned: " + used + ").",
+                "Reference each program on a processor tile with 'program: <name>' or remove unused entries from programs.", 1);
+        }
     }
 
     static void validateProgram(String code, LogicBlock b) throws Exception {
@@ -368,6 +440,7 @@ public final class Blueprints {
         var tiles=new ArrayList<Map<String,Object>>();
         for(Stile t:sc.tiles) tiles.add(inspect(t));
         result.put("tiles",tiles);
+        result.put("summary",BlueprintSummary.analyze(sc));
         if(action.equals("preview")) {
             byte[] preview=PlanImage.render(sc,layout,flag(req,"annotated"));
             write(req,result,preview);

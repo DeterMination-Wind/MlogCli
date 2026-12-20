@@ -380,6 +380,211 @@ def main():
         assert "printflush" in procs[0]["code"]
         print("[PASS] map inspect & map edit (.msav SavePatch + TS auto-compile)")
 
+        # 12. Dedicated subcommand help
+        proc = run_cli("schematic", "export", "--help", env_extra=env)
+        assert "programs:" in proc.stdout and "getlink" in proc.stdout and "1,000" in proc.stdout
+        proc = run_cli("schematic", "validate", "--help", env_extra=env)
+        assert "summary" in proc.stdout
+        proc = run_cli("batch", "--help", env_extra=env)
+        assert "tasks" in proc.stdout
+        print("[PASS] subcommand --help (schematic export/validate, batch)")
+
+        # 13. Multi-program schematic export (layout.programs, --code name=file, --programs, --programs-dir)
+        mp_layout = ROOT / "examples" / "multi_program" / "layout.yaml"
+        mp_msch = tmp / "multi_layout.msch"
+        data, _ = run_json("schematic", "export", "--layout", str(mp_layout), "-o", str(mp_msch), env_extra=env)
+        assert mp_msch.is_file()
+        assert data["summary"]["processorCount"] == 2
+        assert data["summary"]["totalLinks"] == 3
+        assert data["summary"]["timing"]["maxStaticWaitSec"] == 0.05
+
+        # repeatable --code name=file
+        bare_layout = tmp / "bare_mp.yaml"
+        bare_layout.write_text(
+            "name: BareMulti\n"
+            "tiles:\n"
+            "  - id: cell1\n"
+            "    block: world-cell\n"
+            "    x: 1\n"
+            "    y: 0\n"
+            "  - id: message1\n"
+            "    block: message\n"
+            "    x: 2\n"
+            "    y: 0\n"
+            "  - id: w0\n"
+            "    block: world-processor\n"
+            "    x: 0\n"
+            "    y: 0\n"
+            "    program: writer0\n"
+            "    links: { cell1: cell1 }\n"
+            "  - id: r0\n"
+            "    block: world-processor\n"
+            "    x: 0\n"
+            "    y: 1\n"
+            "    program: render0\n"
+            "    links: [cell1, message1]\n",
+            encoding="utf-8",
+        )
+        w_src = ROOT / "examples" / "multi_program" / "writer0.mlog"
+        r_src = ROOT / "examples" / "multi_program" / "render0.mlog"
+        mp_code_msch = tmp / "multi_code.msch"
+        data, _ = run_json(
+            "schematic", "export",
+            "--layout", str(bare_layout),
+            "--code", f"writer0={w_src}",
+            "--code", f"render0={r_src}",
+            "-o", str(mp_code_msch),
+            env_extra=env,
+        )
+        assert mp_code_msch.is_file() and data["summary"]["processorCount"] == 2
+
+        # --programs <yaml>
+        progs_yaml = tmp / "progs.yaml"
+        progs_yaml.write_text(f"writer0: {w_src}\nrender0: {r_src}\n", encoding="utf-8")
+        mp_progs_msch = tmp / "multi_progs.msch"
+        data, _ = run_json(
+            "schematic", "export",
+            "--layout", str(bare_layout),
+            "--programs", str(progs_yaml),
+            "-o", str(mp_progs_msch),
+            env_extra=env,
+        )
+        assert mp_progs_msch.is_file() and data["summary"]["processorCount"] == 2
+
+        # --programs-dir <dir>
+        pdir = tmp / "pdir"
+        pdir.mkdir()
+        (pdir / "writer0.mlog").write_text(w_src.read_text(encoding="utf-8"), encoding="utf-8")
+        (pdir / "render0.mlog").write_text(r_src.read_text(encoding="utf-8"), encoding="utf-8")
+        mp_dir_msch = tmp / "multi_dir.msch"
+        data, _ = run_json(
+            "schematic", "export",
+            "--layout", str(bare_layout),
+            "--programs-dir", str(pdir),
+            "-o", str(mp_dir_msch),
+            env_extra=env,
+        )
+        assert mp_dir_msch.is_file() and data["summary"]["processorCount"] == 2
+        print("[PASS] multi-program schematic export (layout.programs, --code name=file, --programs, --programs-dir)")
+
+        # 14. Actionable structured diagnostics (link.name, program.missing, sim.link.privileged)
+        bad_link_layout = tmp / "bad_link.yaml"
+        bad_link_layout.write_text(
+            "name: BadLink\n"
+            "tiles:\n"
+            "  - id: c1\n"
+            "    block: memory-cell\n"
+            "    x: 1\n"
+            "    y: 0\n"
+            "  - id: p1\n"
+            "    block: micro-processor\n"
+            "    x: 0\n"
+            "    y: 0\n"
+            "    code: 'stop'\n"
+            "    links: { zfirst: c1 }\n",
+            encoding="utf-8",
+        )
+        data, proc = run_json("schematic", "export", "--layout", str(bad_link_layout), env_extra=env, expect_ok=False)
+        assert proc.returncode == 1
+        d0 = data["diagnostics"][0]
+        assert d0["code"] == "schematic.link.name" and d0.get("tile") and d0.get("field") and "cell1" in d0.get("hint", "")
+
+        data, proc = run_json("schematic", "export", "--layout", str(bare_layout), "--code", str(w_src), env_extra=env, expect_ok=False)
+        assert proc.returncode == 1
+        d0 = data["diagnostics"][0]
+        assert d0["code"] == "schematic.program.missing" and "main" in d0["message"] and d0.get("hint")
+
+        priv_scene = tmp / "priv_scene.yaml"
+        priv_scene.write_text("ticks: 5\nlinks:\n  cell1: world-cell\n", encoding="utf-8")
+        data, proc = run_json("simulate", str(sim_mlog), "--sim", str(priv_scene), env_extra=env, expect_ok=False)
+        assert proc.returncode == 1
+        d0 = data["diagnostics"][0]
+        assert d0["code"] == "sim.link.privileged" and "--target world" in d0.get("hint", "")
+        print("[PASS] actionable diagnostics (schematic.link.name, schematic.program.missing, sim.link.privileged)")
+
+        # 15. Blueprint budget summary (memoryOutOfBounds & marker conflict detection)
+        budget_layout = tmp / "budget.yaml"
+        budget_layout.write_text(
+            "name: BudgetCheck\n"
+            "tiles:\n"
+            "  - id: cell1\n"
+            "    block: memory-cell\n"
+            "    x: 1\n"
+            "    y: 0\n"
+            "  - id: p1\n"
+            "    block: world-processor\n"
+            "    x: 0\n"
+            "    y: 0\n"
+            "    code: |\n"
+            "      write 1 cell1 99\n"
+            "      makemarker shape 7 10 10 true\n"
+            "      stop\n"
+            "    links: { cell1: cell1 }\n"
+            "  - id: p2\n"
+            "    block: world-processor\n"
+            "    x: 0\n"
+            "    y: 1\n"
+            "    code: |\n"
+            "      setmarker radius 7 5 0 0\n"
+            "      stop\n",
+            encoding="utf-8",
+        )
+        budget_msch = tmp / "budget.msch"
+        data, _ = run_json("schematic", "export", "--layout", str(budget_layout), "-o", str(budget_msch), env_extra=env)
+        summary = data["summary"]
+        assert len(summary["memoryOutOfBounds"]) == 1 and summary["memoryOutOfBounds"][0]["index"] == 99
+        assert len(summary["markers"]["conflicts"]) == 1 and summary["markers"]["conflicts"][0]["markerId"] == 7
+        val_data, _ = run_json("schematic", "validate", str(budget_msch), env_extra=env)
+        assert len(val_data["summary"]["memoryOutOfBounds"]) == 1
+        print("[PASS] blueprint budget summary (memoryOutOfBounds & marker conflicts)")
+
+        # 16. Headless world-processor + world-cell + marker simulation
+        mp_scene = ROOT / "examples" / "multi_program" / "scene.yaml"
+        data, _ = run_json(
+            "simulate", str(r_src),
+            "--sim", str(mp_scene),
+            "--target", "world",
+            env_extra=env,
+        )
+        assert data["stopReason"] == "stopped"
+        assert data["messages"]["message1"] == "frame=1"
+        assert len(data["memory"]["cell1"]) == 512
+        assert data["markers"]["1"]["radius"] == 12.0
+        assert data["markers"]["1"]["color"] == "#ff5500ff"
+        assert len(data["markerEvents"]) == 3
+        assert data["markerEvents"][0]["op"] == "makemarker"
+        assert data["markerEvents"][2]["color"] == "#ff5500ff"
+        print("[PASS] headless world-processor, world-cell & marker simulation")
+
+        # 17. Public batch API (single + multi-task)
+        batch_req = tmp / "batch_req.json"
+        batch_out = tmp / "batch_out.msch"
+        batch_req.write_text(
+            json.dumps({
+                "tasks": [
+                    {
+                        "command": "schematic",
+                        "action": "export",
+                        "layout": str(mp_layout),
+                        "output": str(batch_out),
+                        "base64": True,
+                    },
+                    {
+                        "command": "simulate",
+                        "source": str(r_src),
+                        "sim": str(mp_scene),
+                        "target": "world",
+                    },
+                ]
+            }),
+            encoding="utf-8",
+        )
+        data, _ = run_json("batch", str(batch_req), env_extra=env)
+        assert data["ok"] is True and len(data["results"]) == 2
+        assert batch_out.is_file() and data["results"][0]["summary"]["processorCount"] == 2
+        assert data["results"][1]["markers"]["1"]["radius"] == 12.0
+        print("[PASS] public batch API (multi-task schematic + simulate)")
+
     print("\nALL ACCEPTANCE TESTS PASSED!")
 
 

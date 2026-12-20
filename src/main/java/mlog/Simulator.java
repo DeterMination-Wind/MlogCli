@@ -71,14 +71,17 @@ public final class Simulator {
         int targetCycles = SimScene.integer(scene.config, "cycles", 0, 0, 1_000_000);
         boolean recordTrace = SimScene.flag(scene.config.get("trace")) || command.equals("debug");
         int traceLimit = SimScene.integer(scene.config, "traceLimit", 500, 1, 50_000);
+        int markerLimit = SimScene.integer(scene.config, "markerLimit", 5000, 1, 100_000);
 
         Map<String, Set<Integer>> breakpoints = parseBreakpoints(scene.config.get("breakpoints"), stats.keySet());
         List<Map<String, Object>> trace = new ArrayList<>();
+        List<Map<String, Object>> markerEvents = new ArrayList<>();
+        Set<Integer> touchedMarkers = new TreeSet<>();
 
         boolean interactive = command.equals("debug") && !Boolean.TRUE.equals(req.get("json"));
         RunState state = interactive
-                ? runInteractive(scene, stats, breakpoints, maxTicks, maxSteps, trace, traceLimit)
-                : runBatch(scene, stats, breakpoints, maxTicks, maxSteps, targetCycles, recordTrace, trace, traceLimit);
+                ? runInteractive(scene, stats, breakpoints, maxTicks, maxSteps, trace, traceLimit, markerEvents, markerLimit, touchedMarkers)
+                : runBatch(scene, stats, breakpoints, maxTicks, maxSteps, targetCycles, recordTrace, trace, traceLimit, markerEvents, markerLimit, touchedMarkers);
 
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("ok", true);
@@ -104,6 +107,11 @@ public final class Simulator {
         }
         result.put("processors", procOutput);
         result.putAll(scene.snapshots());
+        Map<String, Object> markerSnaps = scene.markerSnapshots(touchedMarkers);
+        if (!markerSnaps.isEmpty() || !markerEvents.isEmpty()) {
+            result.put("markers", markerSnaps);
+            result.put("markerEvents", markerEvents);
+        }
         if (recordTrace) result.put("trace", trace);
         if (command.equals("profile")) result.put("profile", buildProfile(stats, state.ticksExecuted));
         return result;
@@ -119,7 +127,7 @@ public final class Simulator {
     private static RunState runBatch(SimScene scene, Map<String, ProcStats> stats,
                                      Map<String, Set<Integer>> breakpoints,
                                      int maxTicks, int maxSteps, int targetCycles,
-                                     boolean recordTrace, List<Map<String, Object>> trace, int traceLimit) {
+                                     boolean recordTrace, List<Map<String, Object>> trace, int traceLimit, List<Map<String, Object>> markerEvents, int markerLimit, Set<Integer> touchedMarkers) {
         RunState st = new RunState();
         ProcStats primary = stats.values().iterator().next();
 
@@ -147,7 +155,7 @@ public final class Simulator {
                         st.hitBreakpoint = Map.of("processor", ps.id, "pc", pc, "tick", tick);
                         return st;
                     }
-                    stepOne(ps, tick, recordTrace, trace, traceLimit);
+                    stepOne(scene, ps, tick, recordTrace, trace, traceLimit, markerEvents, markerLimit, touchedMarkers);
                     st.totalSteps++;
                     if (targetCycles > 0 && ps == primary && ps.cycles >= targetCycles) {
                         cyclesReached = true;
@@ -176,7 +184,7 @@ public final class Simulator {
     private static RunState runInteractive(SimScene scene, Map<String, ProcStats> stats,
                                            Map<String, Set<Integer>> breakpoints,
                                            int maxTicks, int maxSteps,
-                                           List<Map<String, Object>> trace, int traceLimit) throws Exception {
+                                           List<Map<String, Object>> trace, int traceLimit, List<Map<String, Object>> markerEvents, int markerLimit, Set<Integer> touchedMarkers) throws Exception {
         RunState st = new RunState();
         ProcStats current = stats.values().iterator().next();
         int currentTick = 0;
@@ -234,7 +242,7 @@ public final class Simulator {
                             st.stopReason = "stopped";
                             break;
                         }
-                        stepOne(current, currentTick, true, trace, traceLimit);
+                        stepOne(scene, current, currentTick, true, trace, traceLimit, markerEvents, markerLimit, touchedMarkers);
                         st.totalSteps++;
                         if (current.build.executor.yield) {
                             current.build.executor.yield = false;
@@ -265,7 +273,7 @@ public final class Simulator {
                             LExecutor exec = ps.build.executor;
                             if (!ps.build.enabled || exec.stop || !exec.initialized()) continue;
                             for (int i = 0; i < Math.max(1, ps.build.ipt) && st.totalSteps < maxSteps; i++) {
-                                stepOne(ps, currentTick, true, trace, traceLimit);
+                                stepOne(scene, ps, currentTick, true, trace, traceLimit, markerEvents, markerLimit, touchedMarkers);
                                 st.totalSteps++;
                                 if (exec.yield) { exec.yield = false; break; }
                                 if (exec.stop) break;
@@ -310,7 +318,7 @@ public final class Simulator {
                                         break;
                                     }
                                 }
-                                stepOne(ps, currentTick, true, trace, traceLimit);
+                                stepOne(scene, ps, currentTick, true, trace, traceLimit, markerEvents, markerLimit, touchedMarkers);
                                 st.totalSteps++;
                                 if (exec.yield) { exec.yield = false; break; }
                                 if (exec.stop) break;
@@ -432,14 +440,52 @@ public final class Simulator {
         System.err.printf("[%s tick=%d pc=%d] %s%n", ps.id, tick, pc, text);
     }
 
-    private static void stepOne(ProcStats ps, int tick, boolean recordTrace,
-                                List<Map<String, Object>> trace, int traceLimit) {
+    private static void stepOne(SimScene scene, ProcStats ps, int tick, boolean recordTrace,
+                                List<Map<String, Object>> trace, int traceLimit,
+                                List<Map<String, Object>> markerEvents, int markerLimit, Set<Integer> touchedMarkers) {
         LExecutor exec = ps.build.executor;
         int len = ps.instructionCount();
         if (len == 0) return;
         int pc = ps.pc();
         exec.counter.numval = pc;
         ProgramText.Op op = ps.opAt(pc);
+        LExecutor.LInstruction instr = exec.instructions[pc];
+        if (instr instanceof LExecutor.MakeMarkerI mm) {
+            int mid = mm.id.numi();
+            touchedMarkers.add(mid);
+            if (markerEvents.size() < markerLimit) {
+                Map<String, Object> ev = new LinkedHashMap<>();
+                ev.put("tick", tick);
+                ev.put("processor", ps.id);
+                ev.put("pc", pc);
+                ev.put("op", "makemarker");
+                ev.put("type", mm.type);
+                ev.put("id", mid);
+                ev.put("x", SimScene.finite(mm.x.numval));
+                ev.put("y", SimScene.finite(mm.y.numval));
+                ev.put("replace", mm.replace.bool());
+                markerEvents.add(ev);
+            }
+        } else if (instr instanceof LExecutor.SetMarkerI sm) {
+            int mid = sm.id.numi();
+            touchedMarkers.add(mid);
+            if (markerEvents.size() < markerLimit) {
+                Map<String, Object> ev = new LinkedHashMap<>();
+                ev.put("tick", tick);
+                ev.put("processor", ps.id);
+                ev.put("pc", pc);
+                ev.put("op", "setmarker");
+                ev.put("control", sm.type != null ? sm.type.name() : "unknown");
+                ev.put("id", mid);
+                ev.put("p1", scene.value(sm.p1));
+                ev.put("p2", scene.value(sm.p2));
+                ev.put("p3", scene.value(sm.p3));
+                if (sm.type != null && (sm.type.name().equals("color") || sm.type.name().equals("outlineColor"))) {
+                    ev.put("color", "#" + String.format("%08x", (int) Double.doubleToRawLongBits(sm.p1.numval)));
+                }
+                markerEvents.add(ev);
+            }
+        }
 
         if (recordTrace && trace.size() < traceLimit) {
             Map<String, Object> entry = new LinkedHashMap<>();

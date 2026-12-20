@@ -7,6 +7,7 @@ import mindustry.content.Blocks;
 import mindustry.core.GameState;
 import mindustry.core.World;
 import mindustry.ctype.MappableContent;
+import mindustry.game.MapObjectives.*;
 import mindustry.game.Rules;
 import mindustry.game.Team;
 import mindustry.gen.Building;
@@ -108,6 +109,7 @@ final class SimScene {
             state.rules = new Rules();
             state.rules.unitCap = 4096;
             state.rules.canGameOver = false;
+            state.rules.worldProcessorPlayerLink = true;
             world.beginMapLoad();
             world.resize(integer(config,"width",96,4,512),integer(config,"height",96,4,512));
             world.tiles.fill();
@@ -175,7 +177,16 @@ final class SimScene {
                 String link = key.toString();
                 var other = buildings.get(link);
                 if(other == null || other == processor) throw bad(id + ": invalid link " + link);
-                if(!processor.validLink(other)) throw bad(id + ": unreachable link " + link);
+                if(!processor.validLink(other)) {
+                    if(other.block.privileged && !processor.block.privileged) {
+                        throw new DiagnosticException("sim.link.privileged", "simulate", id, "links." + link, id,
+                            id + ": cannot link privileged block '" + other.block.name + "' (" + link + ") from " + processor.block.name + ".",
+                            "Pass '--target world' (or set target: world in project YAML) to simulate world-processor with world-cell/world-message.", 1);
+                    }
+                    throw new DiagnosticException("sim.link.unreachable", "simulate", id, "links." + link, id,
+                        id + ": unreachable link '" + link + "' (" + other.block.name + " at " + other.tileX() + "," + other.tileY() + ").",
+                        "Place the linked block within processor range or set explicit x,y coordinates closer to the processor.", 1);
+                }
                 var connection = new LogicLink(other.tileX(),other.tileY(),link,true);
                 connection.lastBuild = other;
                 processor.links.add(connection);
@@ -423,5 +434,38 @@ final class SimScene {
             unitStates.put(name,data);
         });
         return Map.of("messages",messages,"memory",memory,"units",unitStates,"buildings",blocks);
+    }
+
+    Map<String,Object> markerSnapshots(Set<Integer> ids) {
+        Map<String,Object> out = new LinkedHashMap<>();
+        if(state.markers == null || ids.isEmpty()) return out;
+        for(int id : ids) {
+            ObjectiveMarker m = state.markers.get(id);
+            if(m == null) continue;
+            Map<String,Object> row = new LinkedHashMap<>();
+            row.put("id", id);
+            row.put("type", m.typeName());
+            row.put("world", m.world != 0);
+            row.put("minimap", m.minimap != 0);
+            if(m instanceof PosMarker pm) {
+                row.put("x", finite(World.conv(pm.pos.x)));
+                row.put("y", finite(World.conv(pm.pos.y)));
+            }
+            if(m instanceof ShapeMarker sm) {
+                row.put("radius", finite(sm.radius));
+                row.put("sides", sm.sides);
+                row.put("rotation", finite(sm.rotation));
+                row.put("stroke", finite(sm.stroke));
+                row.put("fill", sm.fill);
+                row.put("outline", sm.outline);
+                if(sm.color != null) row.put("color", "#" + sm.color.toString());
+            }
+            if(m instanceof TextMarker tm) {
+                row.put("text", tm.text);
+                row.put("fontSize", finite(tm.fontSize));
+            }
+            out.put(String.valueOf(id), row);
+        }
+        return out;
     }
 }

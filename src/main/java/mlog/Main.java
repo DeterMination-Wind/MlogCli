@@ -10,6 +10,9 @@ import static mlog.Config.*;
 /** CLI entry point for MlogCli. */
 public final class Main {
     static final String VERSION = "0.1.0";
+    private static final Set<String> BATCH_COMMANDS = Set.of(
+            "symbols", "check", "compile", "verify", "decompile",
+            "simulate", "debug", "profile", "schematic", "inspect", "map", "probe");
 
     private Main() {}
 
@@ -23,14 +26,24 @@ public final class Main {
             verbose = yes(cli.opts.get("verbose"));
 
             if (cli.command.isEmpty() || cli.command.equals("help") || yes(cli.opts.get("help"))) {
+                String helpCmd = cli.command.equals("help")
+                        ? (cli.positional.isEmpty() ? "" : cli.positional.get(0))
+                        : cli.command;
+                String helpSub = cli.command.equals("help")
+                        ? (cli.positional.size() > 1 ? cli.positional.get(1) : "")
+                        : (cli.positional.isEmpty() ? "" : cli.positional.get(0));
+                String text = HelpText.render(VERSION, helpCmd, helpSub);
                 if (jsonMode) {
                     var res = ok();
                     res.put("version", VERSION);
+                    if (!helpCmd.isEmpty()) res.put("command", helpCmd);
+                    if (!helpSub.isEmpty()) res.put("subcommand", helpSub);
                     res.put("commands", List.of("config", "probe", "symbols", "check", "compile", "verify",
-                            "decompile", "simulate", "debug", "profile", "schematic", "inspect", "map", "version", "help"));
+                            "decompile", "simulate", "debug", "profile", "schematic", "inspect", "map", "batch", "version", "help"));
+                    res.put("help", text);
                     emit(res, true);
                 } else {
-                    printHelp();
+                    System.out.print(text);
                 }
                 return;
             }
@@ -81,6 +94,7 @@ public final class Main {
         String command = "";
         final List<String> positional = new ArrayList<>();
         final Map<String, Object> opts = new LinkedHashMap<>();
+        final List<String> codeSpecs = new ArrayList<>();
     }
 
     private static boolean parseStrictBool(String raw, String flag) {
@@ -117,16 +131,17 @@ public final class Main {
                     case "auto-parallel" ->
                             p.opts.put("autoParallel", val == null ? true : parseStrictBool(val, "--auto-parallel"));
                     case "break", "breakpoint" -> breakpoints.add(val != null ? val : nextValue(args, ++i, a));
+                    case "code" -> p.codeSpecs.add(val != null ? val : nextValue(args, ++i, a));
                     case "out", "output" -> p.opts.put("output", val != null ? val : nextValue(args, ++i, a));
                     case "lang", "language" -> p.opts.put("language", val != null ? val : nextValue(args, ++i, a));
                     case "sim", "scene", "fixture" -> p.opts.put("simulationFile", val != null ? val : nextValue(args, ++i, a));
-                    case "ticks", "max-ticks", "steps", "max-steps", "cycles", "ipt", "seed", "trace-limit" -> {
+                    case "ticks", "max-ticks", "steps", "max-steps", "cycles", "ipt", "seed", "trace-limit", "marker-limit" -> {
                         String raw = val != null ? val : nextValue(args, ++i, a);
                         try { p.opts.put(camel(key), Integer.parseInt(raw)); }
                         catch (NumberFormatException ex) { throw new IllegalArgumentException("Expected integer for --" + key + ": " + raw); }
                     }
                     case "game-jar", "target", "mode", "to", "library", "links", "patch", "project",
-                         "query", "category", "declare", "layout", "hardware", "code",
+                         "query", "category", "declare", "layout", "hardware", "programs", "programs-dir",
                          "processor", "input", "source" ->
                             p.opts.put(camel(key), val != null ? val : nextValue(args, ++i, a));
                     default -> throw new IllegalArgumentException("Unknown option: --" + key);
@@ -204,7 +219,8 @@ public final class Main {
             case "inspect" -> runInspect(cli, req);
             case "schematic" -> runSchematic(cli, projectCfg, req);
             case "map" -> runMap(cli, projectCfg, req);
-            default -> error("cli.command", "Unknown command: " + cli.command, 2);
+            case "batch" -> runBatch(cli, projectCfg, req);
+            default -> error("cli.command", "Unknown command: " + cli.command + " (run 'mlog --help' for commands)", 2);
         };
     }
 
@@ -292,11 +308,9 @@ public final class Main {
         return res;
     }
 
-    private static Map<String, Object> resolvePrograms(String file, String defaultMode,
-                                                       Parsed cli, Map<String, Object> project,
-                                                       Map<String, Object> baseReq) throws Exception {
-        String lang = firstNonBlank(text(cli.opts, "language"), text(project, "language"), detectLanguage(file));
-        String raw = readSource(file);
+    private static Map<String, Object> compileSingle(String raw, String lang, String target, String mode,
+                                                     Parsed cli, Map<String, Object> project,
+                                                     Map<String, Object> baseReq) throws Exception {
         if ("mlog".equals(lang)) {
             var okRes = ok();
             okRes.put("programs", Map.of("main", raw));
@@ -307,14 +321,186 @@ public final class Main {
         if (baseReq.containsKey("patch")) compileReq.put("patch", baseReq.get("patch"));
         compileReq.put("source", raw);
         compileReq.put("language", lang);
-        compileReq.put("target", firstNonBlank(text(cli.opts, "target"), text(project, "target"), "processor"));
-        compileReq.put("mode", firstNonBlank(text(cli.opts, "mode"), text(project, "mode"), defaultMode));
+        compileReq.put("target", target);
+        compileReq.put("mode", mode);
         if (cli.opts.containsKey("autoParallel")) compileReq.put("autoParallel", cli.opts.get("autoParallel"));
         else if (project.containsKey("autoParallel")) compileReq.put("autoParallel", project.get("autoParallel"));
         loadLibraryInto(cli.opts, project, compileReq);
         if (baseReq.containsKey("links")) compileReq.put("links", baseReq.get("links"));
         else loadLinksInto(cli.opts, project, compileReq);
         return Json.call("compile", compileReq);
+    }
+
+    private static Map<String, Object> resolvePrograms(String file, String defaultMode,
+                                                       Parsed cli, Map<String, Object> project,
+                                                       Map<String, Object> baseReq) throws Exception {
+        String lang = firstNonBlank(text(cli.opts, "language"), text(project, "language"), detectLanguage(file));
+        String target = firstNonBlank(text(cli.opts, "target"), text(project, "target"), "processor");
+        String mode = firstNonBlank(text(cli.opts, "mode"), text(project, "mode"), defaultMode);
+        return compileSingle(readSource(file), lang, target, mode, cli, project, baseReq);
+    }
+
+    /**
+     * Collects named programs from layout.programs, project.programs, --programs-dir, --programs, and --code.
+     * Returns either {ok: true, programs: Map<String,String>} or a compile failure response.
+     */
+    private static Map<String, Object> collectNamedPrograms(Parsed cli, Map<String, Object> project,
+                                                            Map<String, Object> layout, Path layoutBaseDir,
+                                                            Map<String, Object> baseReq, String defaultMode) throws Exception {
+        Map<String, String> resolved = new LinkedHashMap<>();
+        Set<String> worldPrograms = inferWorldPrograms(layout);
+        String defaultTarget = firstNonBlank(text(cli.opts, "target"), text(project, "target"), "processor");
+        String mode = firstNonBlank(text(cli.opts, "mode"), text(project, "mode"), defaultMode);
+
+        // 1. project.programs (lowest precedence)
+        if (project.get("programs") instanceof Map<?, ?> projProgs) {
+            Path projBase = text(cli.opts, "project").isBlank() ? Path.of(".") : Path.of(text(cli.opts, "project")).toAbsolutePath().normalize().getParent();
+            Map<String, Object> err = loadProgramMap(projProgs, projBase, resolved, worldPrograms, defaultTarget, mode, cli, project, baseReq);
+            if (err != null) return err;
+        }
+
+        // 2. layout.programs
+        if (layout != null && layout.get("programs") instanceof Map<?, ?> layoutProgs) {
+            Map<String, Object> err = loadProgramMap(layoutProgs, layoutBaseDir, resolved, worldPrograms, defaultTarget, mode, cli, project, baseReq);
+            if (err != null) return err;
+        }
+
+        // 3. --programs-dir <dir>
+        String progDir = text(cli.opts, "programsDir");
+        if (!progDir.isBlank()) {
+            Path dir = Path.of(progDir);
+            if (!Files.isDirectory(dir)) throw new IllegalArgumentException("Not a directory: --programs-dir " + progDir);
+            try (var stream = Files.list(dir)) {
+                for (Path f : stream.filter(Files::isRegularFile).sorted().toList()) {
+                    String fn = f.getFileName().toString();
+                    String lower = fn.toLowerCase(Locale.ROOT);
+                    if (!(lower.endsWith(".mlog") || lower.endsWith(".ts") || lower.endsWith(".py")
+                            || lower.endsWith(".cpp") || lower.endsWith(".cc") || lower.endsWith(".c")
+                            || lower.endsWith(".sugar") || lower.endsWith(".ls"))) continue;
+                    String name = stripExtension(fn);
+                    String target = worldPrograms.contains(name) ? "world" : defaultTarget;
+                    Map<String, Object> compiled = compileSingle(Files.readString(f), detectLanguage(fn), target, mode, cli, project, baseReq);
+                    if (!yes(compiled.get("ok"))) return compiled;
+                    mergeCompiledOutput(name, compiled, resolved);
+                }
+            }
+        }
+
+        // 4. --programs <yaml|json>
+        String progFile = text(cli.opts, "programs");
+        if (!progFile.isBlank()) {
+            Path pf = Path.of(progFile).toAbsolutePath().normalize();
+            Map<String, Object> loaded = Config.load(pf);
+            Map<?, ?> entries = loaded.get("programs") instanceof Map<?, ?> nested ? nested : loaded;
+            Map<String, Object> err = loadProgramMap(entries, pf.getParent(), resolved, worldPrograms, defaultTarget, mode, cli, project, baseReq);
+            if (err != null) return err;
+        }
+
+        // 5. Repeatable --code <file> or --code <name=file> (highest precedence)
+        for (String spec : cli.codeSpecs) {
+            String name = "main";
+            String file = spec;
+            int eq = spec.indexOf('=');
+            if (eq > 0 && spec.substring(0, eq).matches("[A-Za-z0-9._-]+")) {
+                name = spec.substring(0, eq);
+                file = spec.substring(eq + 1);
+            }
+            String lang = firstNonBlank(text(cli.opts, "language"), text(project, "language"), detectLanguage(file));
+            String target = worldPrograms.contains(name) ? "world" : defaultTarget;
+            Map<String, Object> compiled = compileSingle(readSource(file), lang, target, mode, cli, project, baseReq);
+            if (!yes(compiled.get("ok"))) return compiled;
+            mergeCompiledOutput(name, compiled, resolved);
+        }
+
+        var res = ok();
+        res.put("programs", resolved);
+        return res;
+    }
+
+    private static Map<String, Object> loadProgramMap(Map<?, ?> entries, Path baseDir, Map<String, String> dest,
+                                                      Set<String> worldPrograms, String defaultTarget, String mode,
+                                                      Parsed cli, Map<String, Object> project,
+                                                      Map<String, Object> baseReq) throws Exception {
+        for (var entry : entries.entrySet()) {
+            String name = entry.getKey().toString();
+            Object val = entry.getValue();
+            if (val == null) continue;
+            String target = worldPrograms.contains(name) ? "world" : defaultTarget;
+            String raw;
+            String lang;
+            if (val instanceof Map<?, ?> obj) {
+                if (obj.containsKey("file") || obj.containsKey("path")) {
+                    String fp = str(obj.containsKey("file") ? obj.get("file") : obj.get("path"));
+                    Path p = resolvePath(baseDir, fp);
+                    raw = Files.readString(p);
+                    lang = firstNonBlank(str(obj.get("language")), str(obj.get("lang")), detectLanguage(p.toString()));
+                } else {
+                    raw = str(obj.containsKey("code") ? obj.get("code") : obj.get("source"));
+                    lang = firstNonBlank(str(obj.get("language")), str(obj.get("lang")), "mlog");
+                }
+                if (obj.containsKey("target")) target = str(obj.get("target"));
+            } else {
+                String textVal = val.toString();
+                if (!textVal.contains("\n") && !textVal.contains("\r")) {
+                    Path candidate = resolvePath(baseDir, textVal);
+                    if (Files.isRegularFile(candidate)) {
+                        raw = Files.readString(candidate);
+                        lang = detectLanguage(candidate.toString());
+                    } else if (looksLikeFilePath(textVal)) {
+                        throw new IllegalArgumentException("Program file not found for '" + name + "': " + candidate);
+                    } else {
+                        raw = textVal;
+                        lang = "mlog";
+                    }
+                } else {
+                    raw = textVal;
+                    lang = "mlog";
+                }
+            }
+            Map<String, Object> compiled = compileSingle(raw, lang, target, mode, cli, project, baseReq);
+            if (!yes(compiled.get("ok"))) return compiled;
+            mergeCompiledOutput(name, compiled, dest);
+        }
+        return null;
+    }
+
+    private static void mergeCompiledOutput(String name, Map<String, Object> compiled, Map<String, String> dest) {
+        if (compiled.get("programs") instanceof Map<?, ?> progs) {
+            if (progs.size() == 1 && progs.containsKey("main")) {
+                dest.put(name, progs.get("main").toString());
+            } else {
+                for (var e : progs.entrySet()) {
+                    String k = e.getKey().toString();
+                    dest.put(k.equals("main") ? name : k, e.getValue().toString());
+                }
+            }
+        }
+    }
+
+    private static Set<String> inferWorldPrograms(Map<String, Object> layout) {
+        Set<String> worldProgs = new HashSet<>();
+        if (layout == null || !(layout.get("tiles") instanceof List<?> tiles)) return worldProgs;
+        for (Object item : tiles) {
+            if (item instanceof Map<?, ?> row && "world-processor".equals(str(row.get("block")))) {
+                String prog = str(row.get("program"));
+                if (!prog.isBlank()) worldProgs.add(prog);
+                else if (row.containsKey("id")) worldProgs.add(str(row.get("id")));
+            }
+        }
+        return worldProgs;
+    }
+
+    private static Path resolvePath(Path baseDir, String raw) {
+        Path p = Path.of(raw);
+        if (p.isAbsolute() || baseDir == null) return p;
+        return baseDir.resolve(p).normalize();
+    }
+
+    private static boolean looksLikeFilePath(String text) {
+        String lower = text.trim().toLowerCase(Locale.ROOT);
+        return lower.endsWith(".mlog") || lower.endsWith(".ts") || lower.endsWith(".py")
+                || lower.endsWith(".cpp") || lower.endsWith(".cc") || lower.endsWith(".c")
+                || lower.endsWith(".sugar") || lower.endsWith(".ls");
     }
 
     private static Map<String, Object> runSimulation(Parsed cli, Map<String, Object> project, Map<String, Object> req) throws Exception {
@@ -334,21 +520,27 @@ public final class Main {
         }
         if (!simCfg.isEmpty()) req.put("simulation", simCfg);
 
-        for (String key : List.of("ticks", "maxTicks", "steps", "maxSteps", "cycles", "ipt", "seed", "trace", "traceLimit", "breakpoints")) {
+        for (String key : List.of("ticks", "maxTicks", "steps", "maxSteps", "cycles", "ipt", "seed", "trace", "traceLimit", "markerLimit", "breakpoints")) {
             if (cli.opts.containsKey(key)) req.put(key, cli.opts.get(key));
         }
         loadLinksInto(cli.opts, project, req);
 
+        Map<String, Object> collected = collectNamedPrograms(cli, project, null, Path.of("."), req, "compact");
+        if (!yes(collected.get("ok"))) return collected;
+        @SuppressWarnings("unchecked")
+        Map<String, String> progs = new LinkedHashMap<>((Map<String, String>) collected.get("programs"));
+
         if (!file.isBlank()) {
             Map<String, Object> compiled = resolvePrograms(file, "compact", cli, project, req);
             if (!yes(compiled.get("ok"))) return compiled;
-            req.put("programs", compiled.get("programs"));
-        } else if (project.get("programs") instanceof Map<?, ?>) {
-            req.put("programs", project.get("programs"));
-        } else {
-            throw new IllegalArgumentException("Missing program source for " + cli.command);
+            if (compiled.get("programs") instanceof Map<?, ?> m) {
+                m.forEach((k, v) -> progs.put(k.toString(), v.toString()));
+            }
         }
-
+        if (progs.isEmpty()) {
+            throw new IllegalArgumentException("Missing program source for " + cli.command + " (supply <file>, --code, --programs, or --project)");
+        }
+        req.put("programs", progs);
         return Json.call(cli.command, req);
     }
 
@@ -362,7 +554,7 @@ public final class Main {
 
     private static Map<String, Object> runSchematic(Parsed cli, Map<String, Object> project, Map<String, Object> req) throws Exception {
         if (cli.positional.isEmpty()) {
-            throw new IllegalArgumentException("Usage: mlog schematic <export|edit|inspect|preview|validate> [input]");
+            throw new IllegalArgumentException("Usage: mlog schematic <export|edit|inspect|preview|validate> [input] (run 'mlog schematic --help')");
         }
         String action = cli.positional.get(0).toLowerCase(Locale.ROOT);
         req.put("action", action);
@@ -370,9 +562,12 @@ public final class Main {
         if (!input.isBlank()) req.put("input", input);
 
         Map<String, Object> layout = map(project.get("layout"));
+        Path layoutBase = text(cli.opts, "project").isBlank() ? Path.of(".") : Path.of(text(cli.opts, "project")).toAbsolutePath().normalize().getParent();
         String layoutFile = text(cli.opts, "layout");
         if (!layoutFile.isBlank()) {
-            Map<String, Object> loaded = Config.load(Path.of(layoutFile));
+            Path lf = Path.of(layoutFile).toAbsolutePath().normalize();
+            layoutBase = lf.getParent();
+            Map<String, Object> loaded = Config.load(lf);
             layout = loaded.containsKey("layout") && loaded.get("layout") instanceof Map<?, ?>
                     ? merge(layout, map(loaded.get("layout")))
                     : merge(layout, loaded);
@@ -384,12 +579,12 @@ public final class Main {
         if (!hwFile.isBlank()) hardware = merge(hardware, Config.load(Path.of(hwFile)));
         if (!hardware.isEmpty()) req.put("hardware", hardware);
 
-        String codeFile = text(cli.opts, "code");
-        if (!codeFile.isBlank()) {
-            Map<String, Object> compiled = resolvePrograms(codeFile, "editable", cli, project, req);
-            if (!yes(compiled.get("ok"))) return compiled;
-            req.put("programs", compiled.get("programs"));
+        Map<String, Object> collected = collectNamedPrograms(cli, project, layout, layoutBase, req, "editable");
+        if (!yes(collected.get("ok"))) return collected;
+        if (collected.get("programs") instanceof Map<?, ?> progs && !progs.isEmpty()) {
+            req.put("programs", progs);
         }
+
         for (String key : List.of("processor", "output", "base64", "copy", "clipboard", "annotated")) {
             if (cli.opts.containsKey(key)) req.put(key, cli.opts.get(key));
         }
@@ -402,9 +597,11 @@ public final class Main {
         }
         req.put("action", cli.positional.get(0).toLowerCase(Locale.ROOT));
         req.put("input", cli.positional.get(1));
-        String codeFile = text(cli.opts, "code");
-        if (!codeFile.isBlank()) {
-            Map<String, Object> compiled = resolvePrograms(codeFile, "editable", cli, project, req);
+        if (!cli.codeSpecs.isEmpty()) {
+            String spec = cli.codeSpecs.get(cli.codeSpecs.size() - 1);
+            int eq = spec.indexOf('=');
+            String file = (eq > 0 && spec.substring(0, eq).matches("[A-Za-z0-9._-]+")) ? spec.substring(eq + 1) : spec;
+            Map<String, Object> compiled = resolvePrograms(file, "editable", cli, project, req);
             if (!yes(compiled.get("ok"))) return compiled;
             req.put("programs", compiled.get("programs"));
         }
@@ -412,6 +609,91 @@ public final class Main {
             if (cli.opts.containsKey(key)) req.put(key, cli.opts.get(key));
         }
         return Json.call("map", req);
+    }
+
+    private static Map<String, Object> runBatch(Parsed cli, Map<String, Object> project, Map<String, Object> req) throws Exception {
+        String file = firstNonBlank(text(cli.opts, "input"), cli.positional.isEmpty() ? "" : cli.positional.get(0));
+        if (file.isBlank()) throw new IllegalArgumentException("Usage: mlog batch <request.json|request.yaml|->");
+        Path baseDir = Path.of(".").toAbsolutePath().normalize();
+        Map<String, Object> payload;
+        if (file.equals("-")) {
+            String raw = new String(System.in.readAllBytes(), StandardCharsets.UTF_8);
+            var opts = new org.yaml.snakeyaml.LoaderOptions();
+            opts.setAllowDuplicateKeys(false);
+            payload = map(new org.yaml.snakeyaml.Yaml(new org.yaml.snakeyaml.constructor.SafeConstructor(opts)).load(raw));
+        } else {
+            Path pf = Path.of(file).toAbsolutePath().normalize();
+            baseDir = pf.getParent();
+            payload = Config.load(pf);
+        }
+        if (payload.get("tasks") instanceof List<?> taskList) {
+            List<Map<String, Object>> results = new ArrayList<>();
+            boolean allOk = true;
+            for (Object item : taskList) {
+                Map<String, Object> sub = runSingleBatchTask(map(item), baseDir, cli, project, req);
+                results.add(sub);
+                if (!yes(sub.get("ok"))) allOk = false;
+            }
+            Map<String, Object> out = new LinkedHashMap<>();
+            out.put("ok", allOk);
+            out.put("command", "batch");
+            out.put("results", results);
+            return out;
+        }
+        return runSingleBatchTask(payload, baseDir, cli, project, req);
+    }
+
+    private static Map<String, Object> runSingleBatchTask(
+        Map<String, Object> payload, Path baseDir, Parsed cli, Map<String, Object> project, Map<String, Object> req
+    ) throws Exception {
+        String command = text(payload, "command").toLowerCase(Locale.ROOT);
+        if (!BATCH_COMMANDS.contains(command)) {
+            throw new IllegalArgumentException("Invalid or missing batch 'command': " + command + " (expected one of " + BATCH_COMMANDS + ")");
+        }
+        Map<String, Object> workerReq = new LinkedHashMap<>(payload);
+        workerReq.remove("command");
+        workerReq.put("gameJar", req.get("gameJar"));
+        if (req.containsKey("verbose")) workerReq.put("verbose", true);
+        if (req.containsKey("json")) workerReq.put("json", true);
+        if (req.containsKey("patch") && !workerReq.containsKey("patch")) workerReq.put("patch", req.get("patch"));
+
+        Path layoutDir = baseDir;
+        if (workerReq.get("layout") instanceof String layoutPath && !layoutPath.isBlank()) {
+            Path lf = resolvePath(baseDir, layoutPath);
+            layoutDir = lf.getParent();
+            workerReq.put("layout", Config.load(lf));
+        }
+        Map<String, Object> layoutObj = workerReq.get("layout") instanceof Map<?, ?> ? map(workerReq.get("layout")) : null;
+        String defaultTarget = firstNonBlank(text(workerReq, "target"), "processor");
+        String mode = firstNonBlank(text(workerReq, "mode"), "editable");
+        Set<String> worldProgs = inferWorldPrograms(layoutObj);
+
+        Map<String, String> resolved = new LinkedHashMap<>();
+        if (layoutObj != null && layoutObj.get("programs") instanceof Map<?, ?> layoutProgs) {
+            Map<String, Object> err = loadProgramMap(layoutProgs, layoutDir, resolved, worldProgs, defaultTarget, mode, cli, project, req);
+            if (err != null) return err;
+        }
+        if (workerReq.get("programs") instanceof Map<?, ?> progMap) {
+            Map<String, Object> err = loadProgramMap(progMap, baseDir, resolved, worldProgs, defaultTarget, mode, cli, project, req);
+            if (err != null) return err;
+        }
+        if (workerReq.get("source") instanceof String srcPath && !srcPath.isBlank()) {
+            Path sf = resolvePath(baseDir, srcPath);
+            if (Files.isRegularFile(sf)) {
+                Map<String, Object> err = loadProgramMap(Map.of("main", sf.toString()), baseDir, resolved, worldProgs, defaultTarget, mode, cli, project, req);
+                if (err != null) return err;
+                workerReq.remove("source");
+            }
+        }
+        if (!resolved.isEmpty()) {
+            workerReq.put("programs", resolved);
+        }
+        if (workerReq.get("sim") instanceof String simPath && !simPath.isBlank()) {
+            Path sf = resolvePath(baseDir, simPath);
+            workerReq.put("simulation", Config.load(sf));
+            workerReq.remove("sim");
+        }
+        return Json.call(command, workerReq);
     }
 
     private static void loadLibraryInto(Map<String, Object> opts, Map<String, Object> project, Map<String, Object> req) throws IOException {
@@ -471,8 +753,14 @@ public final class Main {
             if (result.get("diagnostics") instanceof List<?> diags && !diags.isEmpty()) {
                 for (Object item : diags) {
                     if (item instanceof Map<?, ?> d) {
-                        String loc = d.containsKey("line") ? " (line " + d.get("line") + (d.containsKey("column") ? ":" + d.get("column") : "") + ")" : "";
+                        StringBuilder loc = new StringBuilder();
+                        if (d.containsKey("tile")) loc.append(" [tile ").append(d.get("tile")).append("]");
+                        if (d.containsKey("field")) loc.append(" [field ").append(d.get("field")).append("]");
+                        if (d.containsKey("line")) loc.append(" (line ").append(d.get("line")).append(d.containsKey("column") ? ":" + d.get("column") : "").append(")");
                         System.err.println("[" + d.get("severity") + "] " + d.get("code") + loc + ": " + d.get("message"));
+                        if (d.containsKey("hint")) {
+                            System.err.println("  hint: " + d.get("hint"));
+                        }
                     } else {
                         System.err.println(item);
                     }
@@ -512,44 +800,5 @@ public final class Main {
             return;
         }
         System.out.println(Json.GSON.toJson(result));
-    }
-
-    private static void printHelp() {
-        System.out.println("""
-                MlogCli %s — Mindustry Logic compiler, verifier, simulator & blueprint CLI
-
-                Usage:
-                  mlog <command> [options] [args]
-
-                Commands:
-                  config     Locate, validate, and save the Mindustry game JAR
-                  probe      Verify the configured Mindustry JAR loads cleanly
-                  symbols    Query Mindustry/LogicSugar functions, constants, and content
-                  check      Compile and verify source against vanilla Mindustry (no files written)
-                  compile    Compile TS/Python/C++/Sugar/MLOG to verified MLOG
-                  verify     Verify native MLOG in a clean vanilla Mindustry process
-                  decompile  Decompile MLOG back to TS/Python/C++/Sugar with roundtrip check
-                  simulate   Run headless deterministic simulation of processors, units & buildings
-                  debug      Interactive or breakpoint-driven MLOG debugger
-                  profile    Collect per-instruction hotspot and opcode profiles
-                  schematic  Export, edit, inspect, validate, or preview (.png) .msch schematics
-                  inspect    Inspect a .msch schematic or .msav map
-                  map        Inspect or patch processor code inside a .msav save/map
-                  version    Show version
-                  help       Show this help message
-
-                Common Options:
-                  -j, --json              Emit structured JSON output
-                  --game-jar <path>       Path to Mindustry.jar (or set MINDUSTRY_JAR)
-                  -l, --lang <id>         Source language: ts, python, cpp, sugar, mlog
-                  -t, --target <t>        Target processor type: processor (default), world
-                  -m, --mode <m>          Compile mode: editable (default), compact
-                  -o, --output <path>     Output file or directory
-                  --patch <path>          Apply a Mindustry Data Patch (.hjson/.json/dir/.zip)
-                  --project <file>        Load defaults from a YAML project file
-                  --verbose               Print stack traces on unexpected errors
-
-                Pass '-' as a source file or --code value to read from stdin (set --lang for non-TS).
-                """.formatted(VERSION));
     }
 }
