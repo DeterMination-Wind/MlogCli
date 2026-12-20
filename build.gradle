@@ -32,7 +32,7 @@ tasks.register('installDist',Sync) {
     from(jar) { into 'lib' }
     from('lib') { into 'lib' }
     from('bin') { into 'bin'; filePermissions { unix('rwxr-xr-x') } }
-    from('.') { include 'examples/**','LICENSE','README.md','dependencies.lock','NOTICE.md' }
+    from('.') { include 'docs/**','examples/**','LICENSE','README.md','dependencies.lock','NOTICE.md' }
 }
 tasks.register('distZip',Zip) {
     dependsOn installDist
